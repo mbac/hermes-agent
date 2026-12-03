@@ -653,6 +653,22 @@ def _startup_system_prompt(cfg: dict, task_id: str) -> str:
     return system_prompt
 
 
+def _publish_idle_usage(sid: str, agent) -> None:
+    """The session agent's ``prompt_cache_callback``: one ``session.usage`` frame when a keep-alive renewed
+    the prompt cache between turns. The usage ticker (``_start_usage_ticker``) runs only while a turn does,
+    so nothing else moves the viewers' live/cold indicator on from the old deadline
+    (``gateway/session_usage.py::idle_usage_publisher`` is the canonical owner's twin). Silent for an agent
+    the session no longer holds (``/model``, ``/new`` replaced it mid-refresh) and while a turn runs: its
+    ticker and ``message.complete`` carry the usage."""
+    with _sessions_lock:
+        session = _sessions.get(sid)
+        if session is None or session.get("agent") is not agent or session.get("running"):
+            return
+    with _session_profile_runtime_scope(session):  # a timer thread, outside any turn
+        usage = _get_usage(agent)
+    _emit("session.usage", sid, {"usage": usage})
+
+
 def _make_agent(
     sid: str, key: str, session_id: str | None = None, session_db=None,
     model_override: dict | str | None = None, provider_override: str | None = None,
@@ -717,6 +733,8 @@ def _make_agent(
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)
+    # Read at call time by the keep-alive (``PromptCacheWarmer._announce``), usually between turns.
+    agent.prompt_cache_callback = lambda: _publish_idle_usage(sid, agent)
     if fallback_notice:
         # Emitted once at the start of the next turn via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice
